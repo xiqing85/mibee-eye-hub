@@ -11,6 +11,12 @@
 
 ### Fixed
 
+- **AAC-LC encoder is now real** (`aac` feature): `AacEncoder` was a stub that
+  always bailed. It now drives `fdk-aac` directly, buffering PCM into
+  1024-sample frames and emitting ADTS or raw AAC. Unit tests cover
+  partial-frame buffering, ADTS sync and multi-frame calls. Muxing the AAC
+  track into MP4 remains a follow-up: the audio source still emits G.711 and
+  `MediaFrame::Audio` carries no codec tag.
 - **Stream session rows carry real counters instead of zeros**:
   `StreamHub` now tracks frames/bytes produced by the source
   (`HubStats`, exposed through `HubHandle::stats()`), and the stop
