@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 use anyhow::Result;
@@ -39,6 +40,32 @@ use crate::source::{MediaFrame, Source};
 
 /// Type used to identify an output within a hub.
 pub type OutputId = Uuid;
+
+/// Lock-free session counters for a running hub: every frame the source
+/// hands to the fan-out is counted once, regardless of how fast individual
+/// outputs drain. The web layer reads a snapshot when a stream stops so the
+/// persisted session row has real numbers instead of zeros.
+#[derive(Debug, Default)]
+pub struct HubStats {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl HubStats {
+    /// Record one frame of `bytes` payload.
+    pub fn record(&self, bytes: usize) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Read `(frames, bytes)`.
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.frames.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------
 // StreamHub
@@ -86,6 +113,8 @@ pub struct StreamHub {
     stream_id: Uuid,
     /// Maximum number of outputs allowed.
     max_outputs: usize,
+    /// Session counters shared with every [`HubHandle`].
+    stats: Arc<HubStats>,
 }
 
 impl StreamHub {
@@ -116,6 +145,7 @@ impl StreamHub {
             budget: StreamBudget::new(),
             stream_id: Uuid::new_v4(),
             max_outputs: 16,
+            stats: Arc::new(HubStats::default()),
         }
     }
 
@@ -310,6 +340,7 @@ impl StreamHub {
 
         // Spawn source task AFTER output tasks so outputs can subscribe to the
         // broadcast channel before the source starts sending frames.
+        let stats = Arc::clone(&self.stats);
         let handle: JoinHandle<()> = tokio::spawn(async move {
             // Register stream in lifecycle.
             lifecycle.start(stream_id);
@@ -356,6 +387,7 @@ impl StreamHub {
                         };
 
                         let frame = Arc::new(frame);
+                        stats.record(frame.data().len());
 
                         // Broadcast to all outputs.
                         // If the channel is full, `send` blocks (backpressure).
@@ -407,6 +439,7 @@ impl StreamHub {
             broadcast_tx: self.broadcast_tx.clone(),
             inner: self.inner.clone(),
             global_stop_rx: self.stop_rx.clone(),
+            stats: Arc::clone(&self.stats),
         }
     }
 
@@ -465,9 +498,15 @@ pub struct HubHandle {
     inner: Arc<Mutex<HubInner>>,
     /// Global stop signal.
     global_stop_rx: watch::Receiver<bool>,
+    /// Session counters (frames/bytes produced by the source).
+    stats: Arc<HubStats>,
 }
 
 impl HubHandle {
+    /// Read the session counters `(frames, bytes)` produced so far.
+    pub fn stats(&self) -> (u64, u64) {
+        self.stats.snapshot()
+    }
     /// Attach a new output to the running hub.
     ///
     /// The output is started in its own tokio task and receives frames from
@@ -836,5 +875,14 @@ mod tests {
         assert_eq!(mock_frames[1].timestamp(), 33);
 
         hub.stop();
+    }
+
+    #[test]
+    fn hub_stats_records_frames_and_bytes() {
+        let stats = HubStats::default();
+        assert_eq!(stats.snapshot(), (0, 0));
+        stats.record(100);
+        stats.record(50);
+        assert_eq!(stats.snapshot(), (2, 150));
     }
 }

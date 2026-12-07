@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+### Security
+
+- Updated `serde_json` to 1.0.157 and `url` to 2.5.9
+  (RUSTSEC-2026-0649/0650/0592). `cargo audit` is clean with the repo
+  waivers; `zip`/`zstd` remain conditionally waived as build-only
+  dependencies of `sherpa-onnx-sys`.
+
 ### Fixed
+
+- **Stream session rows carry real counters instead of zeros**:
+  `StreamHub` now tracks frames/bytes produced by the source
+  (`HubStats`, exposed through `HubHandle::stats()`), and the stop
+  handler persists them plus dropped frames and pipeline errors via
+  `finalize_stream_session`. `StreamInfo` gained a `stats` field
+  (additive) used by the API and the stop log.
 
 - **Offline KWS never hit short clips — root cause found and fixed
   (2026-11-11).** The streaming zipformer needs left-context: a

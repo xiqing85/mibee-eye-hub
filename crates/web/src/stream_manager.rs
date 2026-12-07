@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -83,6 +84,37 @@ pub enum StreamStatus {
 
 // ── StreamInfo ───────────────────────────────────────────────────────────────
 
+/// Counters for one stream session (frames/bytes fanned out by the hub,
+/// frames lost to a lagging subscriber, pipeline errors). Snapshotted into
+/// [`StreamInfo::stats`] so the stop handler can persist a real session row
+/// instead of zeros.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StreamStats {
+    /// Frames observed by the hub's frame broadcast.
+    pub frames: u64,
+    /// Total video payload bytes of those frames.
+    pub bytes: u64,
+    /// Frames dropped because a subscriber lagged behind the broadcast.
+    pub dropped: u64,
+    /// Pipeline errors (join failure or stop timeout).
+    pub errors: u64,
+}
+
+/// Live counters shared by the pipeline harvester and [`StreamHandle`].
+/// Frame/byte totals come from the hub's own [`streaming::hub::HubStats`];
+/// this only tracks frames a lagging subscriber never saw. Dropped frames are
+/// easy to lose otherwise: the broadcast ring silently discards them.
+#[derive(Debug, Default)]
+struct StreamCounters {
+    dropped: AtomicU64,
+}
+
+impl StreamCounters {
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
 /// Response type for stream info queries.
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamInfo {
@@ -94,6 +126,8 @@ pub struct StreamInfo {
     pub rtmp_url: Option<String>,
     /// Current stream status.
     pub status: StreamStatus,
+    /// Session counters (zeroed until the stream starts producing frames).
+    pub stats: StreamStats,
 }
 
 // ── StreamHandle ─────────────────────────────────────────────────────────────
@@ -160,6 +194,8 @@ struct StreamHandle {
     /// its parked receiver, every stop leaked a 300-slot broadcast ring).
     /// `stop_stream` drains this and unregisters each mount.
     rtsp_mounts: Vec<(RtspServer, String)>,
+    /// Session counters, incremented by the frame harvester and read at stop.
+    counters: Arc<StreamCounters>,
     /// Current status.
     status: StreamStatus,
 }
@@ -520,6 +556,10 @@ impl StreamManager {
         }
 
         // ── 4. Set up pipeline ──────────────────────────────────────────
+        // Session counters: the frame harvester below increments them, and
+        // stop_stream snapshots them into the StreamInfo the web layer
+        // persists as the stream_sessions row.
+        let counters = Arc::new(StreamCounters::default());
         let (stop_tx, stop_rx) = watch::channel(false);
         let rtsp_base = format!("rtsp://{}:{}", self.advertised_host, RTSP_PORT);
 
@@ -771,11 +811,23 @@ impl StreamManager {
             let harvester_handle = hub_handle.clone();
             let sps_pps_cache: SpsPpsCache = Arc::new(Mutex::new(None));
             let cache_clone = Arc::clone(&sps_pps_cache);
+            let counters_clone = Arc::clone(&counters);
             tokio::spawn(async move {
                 let mut rx = harvester_handle.subscribe_frames();
                 let mut have_sps = false;
                 let mut have_pps = false;
-                while let Ok(frame) = rx.recv().await {
+                loop {
+                    let frame = match rx.recv().await {
+                        Ok(frame) => frame,
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            // The broadcast ring overflowed: these frames never
+                            // reached this subscriber. Record them so the session
+                            // row shows real loss instead of zeros.
+                            counters_clone.dropped.fetch_add(n, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     let streaming::source::MediaFrame::Video { data, .. } = &*frame else {
                         continue;
                     };
@@ -869,6 +921,7 @@ impl StreamManager {
             sub_sps_pps_cache,
             sub_settings,
             rtsp_mounts,
+            counters,
             status: StreamStatus::Running,
         };
 
@@ -885,6 +938,7 @@ impl StreamManager {
             rtsp_url,
             rtmp_url,
             status,
+            stats: StreamStats::default(),
         })
     }
 
@@ -974,28 +1028,43 @@ impl StreamManager {
         }
 
         // Await the pipeline task with timeout.
+        let mut errors = 0u64;
         if let Some(jh) = handle.join_handle.take() {
             match tokio::time::timeout(std::time::Duration::from_secs(5), jh).await {
                 Ok(Ok(())) => {
                     info!(%camera_id, "stream stopped gracefully");
                 }
                 Ok(Err(e)) => {
+                    errors = 1;
                     warn!(%camera_id, error = %e, "pipeline task panicked");
                 }
                 Err(_) => {
+                    errors = 1;
                     warn!(%camera_id, "stream stop timed out after 5s, abandoning handle");
                 }
             }
         }
 
         handle.status = StreamStatus::Stopped;
+        let (frames, bytes) = handle
+            .hub_handle
+            .as_ref()
+            .map(HubHandle::stats)
+            .unwrap_or((0, 0));
+        let stats = StreamStats {
+            frames,
+            bytes,
+            dropped: handle.counters.dropped(),
+            errors,
+        };
 
-        info!(%camera_id, "stream stopped");
+        info!(%camera_id, frames = stats.frames, bytes = stats.bytes, dropped = stats.dropped, errors, "stream stopped");
         Ok(StreamInfo {
             camera_id: camera_id.to_string(),
             rtsp_url: handle.rtsp_url,
             rtmp_url: handle.rtmp_url,
             status: StreamStatus::Stopped,
+            stats,
         })
     }
 
@@ -1019,11 +1088,24 @@ impl StreamManager {
         let streams = self.streams.read().await;
         streams
             .iter()
-            .map(|(camera_id, handle)| StreamInfo {
-                camera_id: camera_id.clone(),
-                rtsp_url: handle.rtsp_url.clone(),
-                rtmp_url: handle.rtmp_url.clone(),
-                status: handle.status.clone(),
+            .map(|(camera_id, handle)| {
+                let (frames, bytes) = handle
+                    .hub_handle
+                    .as_ref()
+                    .map(HubHandle::stats)
+                    .unwrap_or((0, 0));
+                StreamInfo {
+                    camera_id: camera_id.clone(),
+                    rtsp_url: handle.rtsp_url.clone(),
+                    rtmp_url: handle.rtmp_url.clone(),
+                    status: handle.status.clone(),
+                    stats: StreamStats {
+                        frames,
+                        bytes,
+                        dropped: handle.counters.dropped(),
+                        errors: 0,
+                    },
+                }
             })
             .collect()
     }
@@ -1354,6 +1436,16 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let stopped = sm.stop_stream("t-cam").await.expect("stop");
         assert_eq!(stopped.camera_id, "t-cam");
+        // The harvester must report the scripted frames instead of zeros.
+        assert!(
+            stopped.stats.frames >= 4,
+            "expected >=4 harvested frames, got {stopped:?}"
+        );
+        assert!(
+            stopped.stats.bytes > 0,
+            "expected non-zero bytes: {stopped:?}"
+        );
+        assert_eq!(stopped.stats.errors, 0);
         assert!(sm.stop_stream("t-cam").await.is_err(), "double stop errors");
 
         // Permit freed: a new stream with the same id works.
@@ -1505,6 +1597,7 @@ mod tests {
                 sub_sps_pps_cache: None,
                 sub_settings: None,
                 rtsp_mounts: Vec::new(),
+                counters: Arc::new(StreamCounters::default()),
                 status: StreamStatus::Running,
             };
             manager.streams.write().await.insert("cam-1".into(), handle);
@@ -1544,6 +1637,7 @@ mod tests {
                 sub_sps_pps_cache: None,
                 sub_settings: None,
                 rtsp_mounts: Vec::new(),
+                counters: Arc::new(StreamCounters::default()),
                 status: StreamStatus::Running,
             };
             manager
@@ -1584,6 +1678,7 @@ mod tests {
                 sub_sps_pps_cache: None,
                 sub_settings: None,
                 rtsp_mounts: Vec::new(),
+                counters: Arc::new(StreamCounters::default()),
                 status: StreamStatus::Running,
             };
             manager
@@ -1635,6 +1730,7 @@ mod tests {
                 (server.clone(), "live/stop-me".to_string()),
                 (server.clone(), "live/stop-me/sub".to_string()),
             ],
+            counters: Arc::new(StreamCounters::default()),
             status: StreamStatus::Running,
         };
         manager
@@ -1676,6 +1772,7 @@ mod tests {
                 sub_sps_pps_cache: None,
                 sub_settings: None,
                 rtsp_mounts: Vec::new(),
+                counters: Arc::new(StreamCounters::default()),
                 status: StreamStatus::Running,
             };
             manager.streams.write().await.insert("a".into(), handle);
@@ -1697,6 +1794,7 @@ mod tests {
                 sub_sps_pps_cache: None,
                 sub_settings: None,
                 rtsp_mounts: Vec::new(),
+                counters: Arc::new(StreamCounters::default()),
                 status: StreamStatus::Running,
             };
             manager.streams.write().await.insert("b".into(), handle);
@@ -1727,6 +1825,7 @@ mod tests {
             rtsp_url: Some("rtsp://localhost:8554/live/cam-x".into()),
             rtmp_url: None,
             status: StreamStatus::Running,
+            stats: StreamStats::default(),
         };
         let val = serde_json::to_value(&info).unwrap();
         assert_eq!(val["camera_id"], "cam-x");
@@ -1736,12 +1835,20 @@ mod tests {
     }
 
     #[test]
+    fn test_stream_counters_snapshot() {
+        let c = StreamCounters::default();
+        c.dropped.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(c.dropped(), 2);
+    }
+
+    #[test]
     fn test_stream_info_serialization_roundtrip() {
         let info = StreamInfo {
             camera_id: "cam-y".into(),
             rtsp_url: None,
             rtmp_url: None,
             status: StreamStatus::Error("device disconnected".into()),
+            stats: StreamStats::default(),
         };
         let json = serde_json::to_string(&info).unwrap();
         // We can't deserialize back because StreamInfo doesn't derive

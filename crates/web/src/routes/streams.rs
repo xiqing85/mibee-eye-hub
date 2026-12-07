@@ -106,11 +106,21 @@ pub async fn stop_stream(
     };
 
     match stream_manager.stop_stream(&id).await {
-        Ok(_info) => {
-            // Log stream session end (best-effort).
-            // TODO: wire actual stats (bytes/frames/errors) from StreamManager when available.
+        Ok(info) => {
+            // Persist the real session counters (frames/bytes from the hub
+            // harvester; dropped frames and pipeline errors fold into the
+            // error column until the schema grows dedicated fields).
+            let stats = info.stats;
+            if let Err(e) = db::finalize_stream_session(
+                &db,
+                &id,
+                stats.bytes as i64,
+                stats.frames as i64,
+                (stats.errors + stats.dropped) as i64,
+            )
+            .await
             {
-                let _ = db::finalize_stream_session(&db, &id, 0, 0, 0).await;
+                tracing::warn!(camera_id = %id, error = %e, "failed to finalize stream session");
             }
 
             // Update DB status.
@@ -122,7 +132,14 @@ pub async fn stop_stream(
             };
             let _ = db::update_camera(&db, &updated).await;
 
-            tracing::info!(camera_id = %id, "stream stopped");
+            tracing::info!(
+                camera_id = %id,
+                frames = stats.frames,
+                bytes = stats.bytes,
+                dropped = stats.dropped,
+                errors = stats.errors,
+                "stream stopped"
+            );
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"status": "ok", "camera_id": id})),
