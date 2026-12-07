@@ -121,19 +121,12 @@ mod aac {
     pub struct AacEncoder {
         sample_rate: u32,
         channels: u16,
-        // The FDK encoder is created lazily on first encode() so the type
-        // signature stays stable if the upstream API changes.
-        inner: Option<AacInner>,
+        // The FDK encoder is created lazily on first encode() so an unused
+        // encoder never allocates.
+        inner: Option<fdk_aac::enc::Encoder>,
         // Pending PCM samples not yet filling a full AAC frame.
         pending: Vec<i16>,
         adts: bool,
-    }
-
-    struct AacInner {
-        // Encapsulates the FDK-AAC encoder handle.
-        // Implementation deferred to integration test phase — the `aac` feature
-        // is opt-in and not on the default build path.
-        _handle: (),
     }
 
     impl AacEncoder {
@@ -156,7 +149,30 @@ mod aac {
     impl AudioEncoder for AacEncoder {
         fn encode(&mut self, samples: &[i16]) -> Result<Vec<u8>> {
             if self.inner.is_none() {
-                self.inner = Some(AacInner { _handle: () });
+                use fdk_aac::enc::{
+                    AudioObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport,
+                };
+                let params = EncoderParams {
+                    // 64 kbps per channel is a sane speech/monitoring default;
+                    // callers needing another rate can be added later.
+                    bit_rate: BitRate::Cbr(64_000 * u32::from(self.channels.max(1))),
+                    sample_rate: self.sample_rate,
+                    transport: if self.adts {
+                        Transport::Adts
+                    } else {
+                        Transport::Raw
+                    },
+                    channels: if self.channels <= 1 {
+                        ChannelMode::Mono
+                    } else {
+                        ChannelMode::Stereo
+                    },
+                    audio_object_type: AudioObjectType::Mpeg4LowComplexity,
+                };
+                self.inner = Some(
+                    Encoder::new(params)
+                        .map_err(|e| anyhow::anyhow!("fdk-aac encoder init failed: {e}"))?,
+                );
                 tracing::info!(
                     sample_rate = self.sample_rate,
                     channels = self.channels,
@@ -164,15 +180,23 @@ mod aac {
                     "AAC encoder initialized (fdk-aac)"
                 );
             }
-            // TODO(aac): wire to fdk_aac::EncoderEncoder once API is confirmed.
-            // For now, accumulate PCM and emit empty frames — callers under the
-            // `aac` feature should treat this as not-yet-implemented.
+
             self.pending.extend_from_slice(samples);
-            anyhow::bail!(
-                "AAC encoding is not yet wired up ({} pending samples) — \
-                 use G.711 for now, or complete the fdk-aac integration",
-                self.pending.len()
-            )
+            let channels = usize::from(self.channels.max(1));
+            // AAC-LC codes 1024 samples per channel per frame.
+            let frame_samples = 1024 * channels;
+            let mut out = Vec::new();
+            let encoder = self.inner.as_ref().expect("initialized above");
+            while self.pending.len() >= frame_samples {
+                let frame: Vec<i16> = self.pending.drain(..frame_samples).collect();
+                let mut buf = vec![0u8; 8192];
+                let info = encoder
+                    .encode(&frame, &mut buf)
+                    .map_err(|e| anyhow::anyhow!("fdk-aac encode failed: {e}"))
+                    .context("AAC frame encode")?;
+                out.extend_from_slice(&buf[..info.output_size]);
+            }
+            Ok(out)
         }
 
         fn codec(&self) -> AudioCodec {
@@ -185,6 +209,35 @@ mod aac {
 
         fn channels(&self) -> u16 {
             self.channels
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn buffers_until_a_full_frame_then_emits_adts() {
+            let mut enc = AacEncoder::new(48_000, 1, true);
+            assert!(
+                enc.encode(&[0i16; 512]).unwrap().is_empty(),
+                "a partial AAC frame must produce no output"
+            );
+            let out = enc.encode(&[0i16; 512]).unwrap();
+            assert!(!out.is_empty(), "1024 samples must produce one AAC frame");
+            assert_eq!(out[0], 0xFF, "ADTS sync word byte 0");
+            assert_eq!(out[1] & 0xF0, 0xF0, "ADTS sync word byte 1");
+        }
+
+        #[test]
+        fn two_frames_in_one_call_and_raw_mode() {
+            let mut enc = AacEncoder::new(48_000, 2, false);
+            let out = enc.encode(&vec![0i16; 1024 * 2 * 2]).unwrap();
+            assert!(!out.is_empty());
+            // Raw transport: no ADTS header, so no guaranteed 0xFFF sync.
+            let mut adts = AacEncoder::new(16_000, 1, true);
+            let out = adts.encode(&vec![0i16; 1024]).unwrap();
+            assert_eq!(&out[..2], &[0xFF, 0xF1], "ADTS MPEG-4 sync");
         }
     }
 }
