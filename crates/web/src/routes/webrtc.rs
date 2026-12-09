@@ -7,25 +7,23 @@
 //!
 //! # Status
 //!
-//! The endpoint scaffolding, config gating, and request/response shapes are
-//! implemented here. The actual SRTP/ICE/RTP plumbing is provided by the
-//! `str0m` crate (sans-IO WebRTC). Integration of str0m's `Rtc` instance with
-//! the hub's H.264 NAL stream (RTP packetisation + DTLS handshake driving) is
-//! the remaining work — until then these endpoints return 501 to indicate the
-//! WebRTC transport is not yet wired up, even when enabled in config.
-//!
-//! When `str0m` integration lands, the flow will be:
-//!   1. POST /api/webrtc/whep/{camera_id} with SDP offer body
-//!   2. Create an `Rtc`, add an H.264 video track, drive ICE/DTLS to connected
-//!   3. Subscribe to the camera's frame broadcast, packetise NALs into RTP
-//!   4. Return the SDP answer; subsequent RTP/SRTP flows over a UDP task
+//! WHEP is implemented in [`crate::webrtc_whep`] on top of `str0m`
+//! (ICE/DTLS/SRTP/BWE and the H.264 payloader). The route answers an SDP
+//! offer and drives the session in a background task. WHIP ingest is
+//! deliberately not implemented (501): the local-camera product never acts
+//! as a WebRTC ingest endpoint.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use axum::extract::{Extension, Path};
+use axum::http::header;
 use axum::response::IntoResponse;
 use tracing::debug;
 
 use crate::errors::ApiError;
 use crate::stream_manager::StreamManager;
+use crate::webrtc_whep::WhepSession;
 use security::middleware::AuthenticatedUser;
 
 /// POST /api/webrtc/whep/{camera_id} — WHEP egress (browser pulls a stream).
@@ -38,6 +36,7 @@ use security::middleware::AuthenticatedUser;
 #[tracing::instrument(skip_all)]
 pub async fn whep(
     Extension(stream_manager): Extension<std::sync::Arc<StreamManager>>,
+    Extension(advertised_host): Extension<Arc<String>>,
     Extension(_user): Extension<AuthenticatedUser>,
     Path(camera_id): Path<String>,
     body: String,
@@ -47,30 +46,40 @@ pub async fn whep(
     if !stream_manager.has_stream(&camera_id).await {
         return ApiError::conflict("stream not active — start the camera first").into_response();
     }
+    let Some(frames) = stream_manager.subscribe_frames(&camera_id).await else {
+        return ApiError::conflict("stream has no frame broadcast").into_response();
+    };
+    let sps_pps = stream_manager.sps_pps(&camera_id).await;
+    let host = advertised_ip(&advertised_host).await;
 
-    debug!(
-        camera_id = %camera_id,
-        offer_len = body.len(),
-        "WHEP SDP offer received"
-    );
+    debug!(camera_id = %camera_id, offer_len = body.len(), %host, "WHEP SDP offer received");
 
-    // TODO(str0m): implement the full WHEP flow:
-    //   1. Parse the SDP offer.
-    //   2. Create a str0m `Rtc`, add an H.264 (H.264/90000) video track with
-    //      the camera's SPS/PPS as a/sprop-parameter-sets.
-    //   3. Accept the offer, produce an SDP answer.
-    //   4. Spawn a UDP task that drives `Rtc::handle_input`/`poll_output` and
-    //      packetises NAL units from `stream_manager.subscribe_frames()` into
-    //      RTP on the video track.
-    //   5. Return the answer with Content-Type: application/sdp.
-    //
-    // Until then, signal that the transport is not wired up so the browser
-    // shows a clear error rather than hanging on a partial handshake.
-    ApiError::not_implemented(
-        "WebRTC transport is enabled in config but the str0m RTP bridge is not yet implemented. \
-         Use the MSE (stream.mse) or MJPEG (/live) transport for now.",
-    )
-    .into_response()
+    match WhepSession::accept(&body, host, frames, camera_id.clone(), sps_pps).await {
+        Ok((session, answer)) => {
+            tokio::spawn(session.run());
+            ([(header::CONTENT_TYPE, "application/sdp")], answer).into_response()
+        }
+        Err(e) => ApiError::bad_request(format!("WHEP negotiation failed: {e}")).into_response(),
+    }
+}
+
+/// Resolve the host the hub advertises into the ICE address to bind.
+///
+/// Falls back to loopback when the advertised host is "localhost" or cannot
+/// be resolved (same-machine browsers and tests). Unspecified addresses
+/// (0.0.0.0) never yield a usable candidate.
+async fn advertised_ip(host: &str) -> IpAddr {
+    let usable = |ip: IpAddr| ip.is_ipv4() && !ip.is_unspecified();
+    match host.parse::<IpAddr>() {
+        Ok(ip) if usable(ip) => ip,
+        _ => match tokio::net::lookup_host((host, 0)).await {
+            Ok(addrs) => addrs
+                .map(|a| a.ip())
+                .find(|ip| usable(*ip))
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Err(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        },
+    }
 }
 
 /// POST /api/webrtc/whip/{camera_id} — WHIP ingest (browser pushes a stream).

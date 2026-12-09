@@ -293,7 +293,10 @@ pub async fn get_capabilities(
         // Low-resolution substream (SPEC appendix A #20): advertised
         // while any active stream runs with a substream.
         "substream": stream_manager.any_substream_active().await,
-        "webrtc": false,
+        // WHEP egress is implemented (browser pulls H.264 over str0m);
+        // WHIP ingest deliberately returns 501 (the local-camera product
+        // never needs it). Advertise only when there is video to send.
+        "webrtc": video_capable,
         "events": events,
         "config_apply": {"default": "immediate", "sections": {"scene": "immediate"},
                          "auto": true},

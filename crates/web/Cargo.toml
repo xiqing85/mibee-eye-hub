@@ -28,6 +28,7 @@ protocols = { path = "../protocols" }
 gb28181-rs.workspace = true
 onvif-device-rs.workspace = true
 uuid.workspace = true
+str0m.workspace = true
 capture = { path = "../capture" }
 streaming = { path = "../streaming" }
 axum-server.workspace = true

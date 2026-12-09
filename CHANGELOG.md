@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- **WHEP WebRTC egress** (`POST /api/webrtc/whep/{camera_id}`): a str0m-driven
+  ICE-lite/DTLS/SRTP session sends the camera's H.264 access units to a
+  browser. An AU assembler groups per-NAL hub frames by timestamp, waits for
+  a keyframe, prepends cached SPS/PPS, and resets on PLI/FIR. The `webrtc`
+  capability is advertised when video is available. WHIP ingest stays 501
+  (the local-camera product never needs it). A loopback test drives a real
+  UDP socket, a client `Rtc` and the session end to end and asserts an IDR
+  arrives.
+
 ### Security
 
 - Updated `serde_json` to 1.0.157 and `url` to 2.5.9

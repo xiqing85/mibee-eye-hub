@@ -29,6 +29,7 @@ pub mod ptz_proxy;
 pub mod routes;
 pub mod server;
 pub mod stream_manager;
+pub mod webrtc_whep;
 pub mod zones;
 
 #[cfg(test)]
