@@ -130,6 +130,7 @@ mibee-eye/
 | **GB28181 SIP-Date 校时观察** | REGISTER `Date` 头的平台时钟漂移（§9.10.2） | 漂移>5s WARN（每次再偏 5s 才重复告警）；绝不改系统时钟 | ✅ 已实现并连接 |
 | **GB28181 MobilePosition** | 订阅周期上报静态坐标 | gb28181-rs `with_position_source`（配置为空则不上报） | ✅ 已实现并连接 |
 | **H.264** | NAL 单元解析器、SPS/PPS、关键帧检测 | 手写（`H264Parser`） | ✅ 用于所有视频输出 |
+| **硬件 H.264 编码（VAAPI）** | Intel/AMD via libva | `kodecs-vaapi`（运行时 dlopen，无需编译期 libva） | ✅ 已实现（`--features vaapi`）；NVENC 仍为桩 |
 | **H.265 解码** | 浏览器回退到 H.264 | — | ⚠️ 浏览器不支持通用；v1 仅 H.264 |
 | **浏览器实时预览** | 通过 `<img>` 的 MJPEG 多部分流 | `/api/cameras/{id}/live` 路由（进程内 OpenH264，无 ffmpeg 子进程） | ✅ 已实现并连接 |
 | **本地录制** | 带自动清理的 MP4 分段归档 | 根据录制配置自动连接每摄像头的 `FileOutput` | ✅ 已实现并连接 |

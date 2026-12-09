@@ -13,6 +13,14 @@
   UDP socket, a client `Rtc` and the session end to end and asserts an IDR
   arrives.
 
+- **VAAPI H.264 hardware encoding** (`vaapi` feature): the Intel/AMD backend
+  is no longer a stub. It uses `kodecs-vaapi` (BSD-3, libva loaded at
+  runtime) on a dedicated thread because the libva context is `!Send`,
+  converts I420 to NV12, honours `force_keyframe`, and reports real
+  dimensions. Probed on Intel Iris Xe (iHD 1.20) with an IDR+P test;
+  `select_best` prefers it when the feature is on and an Intel/AMD GPU is
+  present. NVENC remains a documented stub (no NVIDIA SDK on the build host).
+
 ### Security
 
 - Updated `serde_json` to 1.0.157 and `url` to 2.5.9
