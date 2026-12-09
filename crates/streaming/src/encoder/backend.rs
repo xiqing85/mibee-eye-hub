@@ -253,6 +253,7 @@ impl VaapiBackend {
     }
 }
 
+#[cfg(feature = "vaapi")]
 impl Drop for VaapiBackend {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(VaapiCmd::Stop);
