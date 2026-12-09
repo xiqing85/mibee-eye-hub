@@ -18,7 +18,7 @@ aac = ["dep:fdk-aac"]
 ai = ["dep:ort", "dep:tokenizers"]
 # Enable Intel/AMD hardware H.264 encoding via libva (VAAPI). Requires libva at
 # build/run time. Off by default — the software (OpenH264) path is always built.
-vaapi = []
+vaapi = ["dep:kodecs-vaapi"]
 # Voice interaction (wake word + offline ASR via sherpa-onnx). Requires
 # the sherpa-onnx static libs at build time (SHERPA_ONNX_LIB_DIR); off by
 # default so default builds and CI need nothing extra.
@@ -39,6 +39,7 @@ nvenc = []
 turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
+kodecs-vaapi = { version = "0.1", optional = true }
 libc = "0.2"
 pinyin = { version = "0.10", features = ["with_tone"] }
 capture = { path = "../capture" }

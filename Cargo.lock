@@ -2749,6 +2749,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-h264"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "658de8b7351a18a6de989e6b2090bb77a6142ed837793e7695d34d0dc9399cee"
+dependencies = [
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "kodecs-h265"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59c2a8e545899bd7204ed9ec56ea8170a156446a89e2af7dac00f098d1644ba5"
+dependencies = [
+ "kodecs-h264",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "kodecs-vaapi"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc073cfc6f6955e88a3e44699aa920deaddc563b1d417c07ca9c99e9182c0655"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "kodecs-h264",
+ "kodecs-h265",
+ "libloading 0.9.0",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "ksni"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5571,6 +5605,7 @@ dependencies = [
  "http",
  "jpeg-decoder",
  "jpeg-encoder",
+ "kodecs-vaapi",
  "libc",
  "llama-cpp-2",
  "muxide",

@@ -307,7 +307,7 @@ impl YUVSource for &Yuv420p {
 /// (7) and PPS (8) aren't "keyframes" but downstream consumers treat them as
 /// metadata that must precede an IDR, so marking them as keyframe-bearing is
 /// the convention used throughout the streaming pipeline.
-fn split_annex_b_to_nals(annex_b: &[u8], is_keyframe: bool) -> Vec<NalUnit> {
+pub(crate) fn split_annex_b_to_nals(annex_b: &[u8], is_keyframe: bool) -> Vec<NalUnit> {
     let mut nals = Vec::new();
     let mut i = 0;
     let n = annex_b.len();
