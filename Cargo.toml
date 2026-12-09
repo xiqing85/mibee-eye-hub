@@ -17,6 +17,8 @@ license = "Apache-2.0"
 rust-version = "1.88"
 
 [workspace.dependencies]
+# Sans-IO WebRTC (WHEP/WHIP signalling, ICE/DTLS/SRTP/BWE) for the hub.
+str0m = "0.26"
 # ONVIF Device stack — 0.13.0: radiometry/fault/digest/cap parity + the
 # GetMetadataUri metadata_path seam (defaults to /metadata via ::new()).
 onvif-device-rs = "0.13.0"

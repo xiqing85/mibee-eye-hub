@@ -128,6 +128,7 @@ mibee-eye/
 | **GB28181 SIP-Date observation** | platform clock drift from REGISTER `Date` (§9.10.2) | >5s drift WARNs once per excursion move; clock never adjusted | ✅ Implemented & wired in |
 | **GB28181 MobilePosition** | static coordinates on subscription cadence | gb28181-rs `with_position_source` (empty config = no reporting) | ✅ Implemented & wired in |
 | **H.264** | NAL unit parser, SPS/PPS, keyframe detection | Hand-written (`H264Parser`) | ✅ Used by all video outputs |
+| **WebRTC WHEP egress** | Browser pulls H.264 via ICE/DTLS/SRTP | `str0m` (sans-IO), AU assembler waits for a keyframe | ✅ Implemented & wired (`/api/webrtc/whep/{id}`); WHIP ingest ❌ (501, not needed locally) |
 | **H.265 decode** | Browser fallback to H.264 | — | ⚠️ Not universal in browsers; H.264 only for v1 |
 | **Browser live preview** | MJPEG multipart stream via `<img>` | `/api/cameras/{id}/live` route (in-process OpenH264, no ffmpeg subprocess) | ✅ Implemented & wired in |
 | **Local recording** | MP4 segment archive with auto-prune | `FileOutput` auto-attached per-camera based on recording config | ✅ Implemented & wired in |
