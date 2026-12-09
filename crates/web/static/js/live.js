@@ -25,6 +25,14 @@ function mseEndpoint() {
   return quality === 'sub' ? 'stream.sub.mse' : 'stream.mse';
 }
 
+/// Resolve a persisted quality preference against what the device serves.
+/// A stored "sub" outlives the device's substream capability (config change,
+/// different device on the same origin), and keeping it makes the player
+/// fetch a 404 endpoint forever behind the loading overlay.
+export function effectiveQuality(preference, substreamAvailable) {
+  return preference === 'sub' && substreamAvailable ? 'sub' : 'main';
+}
+
 function updateQualityButton() {
   const btn = $('btn-quality');
   if (!btn) return;
@@ -215,6 +223,12 @@ async function rotateDeviceFromLive() {
 
 export async function startLive() {
   stopLive();
+  // Never point the player at a substream this device does not serve.
+  const resolved = effectiveQuality(quality, hasCap('substream'));
+  if (resolved !== quality) {
+    quality = resolved;
+    localStorage.setItem('mibee_quality', quality);
+  }
   // Device-level rotation is baked into the stream (SPEC appendix A #19);
   // no CSS rotation here — the config doc is fetched once per session only
   // to state the live-page rotate button (Pi dialects expose
