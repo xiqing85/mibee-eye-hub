@@ -33,6 +33,27 @@ export function effectiveQuality(preference, substreamAvailable) {
   return preference === 'sub' && substreamAvailable ? 'sub' : 'main';
 }
 
+/// A 404 on the MSE endpoint while playing the substream means the device
+/// stopped serving it (config change, firmware downgrade): fall back to main
+/// exactly once instead of retrying a dead endpoint until the engine gives up.
+/// Returns the quality to switch to, or null to keep the normal retry path.
+export function substreamFallback(preference, status, alreadyFellBack) {
+  return preference === 'sub' && status === 404 && !alreadyFellBack ? 'main' : null;
+}
+
+/// Pick a buffered range start to jump to when the playhead is stuck.
+/// Ranges behind the playhead are ignored. During normal playback only
+/// near gaps (<= maxGap seconds) are bridged; right after a reconnect the
+/// first range ahead wins whatever the gap, because the server timeline
+/// may have skipped far ahead and a full player teardown is worse.
+export function seekTarget(buffered, currentTime, allowAnyGap, maxGap = 10) {
+  for (let i = 0; i < buffered.length; i++) {
+    const gap = buffered.start(i) - currentTime;
+    if (gap > 0 && (gap <= maxGap || allowAnyGap)) return buffered.start(i) + 0.05;
+  }
+  return null;
+}
+
 function updateQualityButton() {
   const btn = $('btn-quality');
   if (!btn) return;
@@ -308,6 +329,10 @@ function startMse(cameraIdArg, onGiveUp) {
   let ms = null, sb = null, queue = [], abort = null, stall = null, pruning = false;
   let watchdog = null, lastCt = -1, stuckTicks = 0;
   let refetching = false;
+  // Armed at every new connection; the watchdog may jump any gap once.
+  let seekOnNextRange = false;
+  // A substream 404 already switched this engine to main.
+  let fellBackToMain = false;
   // fetchStream is declared inside onOpen (buildPlayer); the
   // transport-recovery backoff below runs in this scope, so it must
   // go through the slot onOpen fills — calling the name directly is
@@ -394,14 +419,14 @@ function startMse(cameraIdArg, onGiveUp) {
       if (video.currentTime === lastCt) {
         // Buffer gap ahead (a refetch skipped real time while the server
         // held the timeline): jump to the next buffered range instead of
-        // freezing at the edge.
-        const b = video.buffered;
-        for (let i = 0; i < b.length; i++) {
-          if (b.start(i) > video.currentTime && b.start(i) - video.currentTime <= 10) {
-            video.currentTime = b.start(i) + 0.05;
-            stuckTicks = 0;
-            return;
-          }
+        // freezing at the edge. After a reconnect the first range is taken
+        // whatever the gap (seekTarget's allowAnyGap).
+        const target = seekTarget(video.buffered, video.currentTime, seekOnNextRange);
+        if (target !== null) {
+          video.currentTime = target;
+          seekOnNextRange = false;
+          stuckTicks = 0;
+          return;
         }
         stuckTicks += 1;
         if (video.paused) video.play().catch(() => { /* retried next tick */ });
@@ -494,6 +519,7 @@ function startMse(cameraIdArg, onGiveUp) {
 
     async function fetchStream() {
       resetStall(); // covers the fetch setup + first-byte (IDR) wait too
+      seekOnNextRange = true; // a new connection may resume a far-ahead timeline
       const controller = new AbortController();
       abort = controller;
       try {
@@ -501,6 +527,17 @@ function startMse(cameraIdArg, onGiveUp) {
           credentials: 'same-origin',
           signal: controller.signal,
         });
+        const fallback = substreamFallback(quality, resp.status, fellBackToMain);
+        if (fallback) {
+          // The device no longer serves the substream: switch to main and
+          // rebuild the player instead of retrying the dead endpoint.
+          fellBackToMain = true;
+          quality = fallback;
+          localStorage.setItem('mibee_quality', quality);
+          updateQualityButton();
+          hardReconnect();
+          return;
+        }
         if (!resp.ok || !resp.body) { refetch(); return; }
         const reader = resp.body.getReader();
         for (;;) {

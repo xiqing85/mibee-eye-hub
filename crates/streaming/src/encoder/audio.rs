@@ -20,8 +20,10 @@ pub enum AudioCodec {
     Mulaw,
     /// G.711 A-law. 16 → 8 kbps. Used by some E1/T1 SIP trunks.
     Alaw,
-    /// AAC-LC. Required for RTMP/MP4 audio compliance.
-    #[cfg(feature = "aac")]
+    /// AAC-LC, carried as ADTS frames. Required for RTMP/MP4 audio
+    /// compliance. Encoding to AAC is only available with the `aac`
+    /// feature (fdk-aac); the tag itself is always present so audio
+    /// frames carry their codec regardless of what encoded them.
     Aac,
 }
 
@@ -86,7 +88,6 @@ impl AudioEncoder for G711Encoder {
                 .iter()
                 .map(|&s| protocols::audio_codec::pcm_to_alaw(s))
                 .collect(),
-            #[cfg(feature = "aac")]
             AudioCodec::Aac => unreachable!("G711Encoder cannot produce AAC"),
         };
         Ok(out)
@@ -249,8 +250,9 @@ pub use aac::AacEncoder;
 
 /// Construct the default audio encoder for the running configuration.
 ///
-/// Without the `aac` feature this always returns G.711 μ-law. With `aac`,
-/// callers can request AAC explicitly.
+/// `Aac` returns an ADTS AAC-LC encoder when the `aac` feature is enabled.
+/// Without the feature it falls back to G.711 μ-law with a warning —
+/// callers that depend on AAC must be built with `--features aac`.
 pub fn default_encoder(
     codec: AudioCodec,
     sample_rate: u32,
@@ -259,8 +261,19 @@ pub fn default_encoder(
     match codec {
         AudioCodec::Mulaw => Box::new(G711Encoder::mulaw(sample_rate, channels)),
         AudioCodec::Alaw => Box::new(G711Encoder::alaw(sample_rate, channels)),
-        #[cfg(feature = "aac")]
-        AudioCodec::Aac => Box::new(AacEncoder::new(sample_rate, channels, true)),
+        AudioCodec::Aac => {
+            #[cfg(feature = "aac")]
+            {
+                Box::new(AacEncoder::new(sample_rate, channels, true))
+            }
+            #[cfg(not(feature = "aac"))]
+            {
+                tracing::warn!(
+                    "AAC requested but the `aac` feature is disabled; using G.711 μ-law"
+                );
+                Box::new(G711Encoder::mulaw(sample_rate, channels))
+            }
+        }
     }
 }
 

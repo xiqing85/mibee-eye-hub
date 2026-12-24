@@ -110,6 +110,7 @@ mod tests {
     async fn test_mock_output_send_before_start() {
         let mut out = MockOutput::new();
         let frame = MediaFrame::Audio {
+            codec: crate::encoder::audio::AudioCodec::Mulaw,
             data: vec![],
             timestamp: 0,
         };

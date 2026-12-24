@@ -353,6 +353,7 @@ mod tests {
 
         // Audio frames should be silently dropped (no error, no data)
         let frame = MediaFrame::Audio {
+            codec: crate::encoder::audio::AudioCodec::Mulaw,
             data: vec![0xFF; 160],
             timestamp: 100,
         };

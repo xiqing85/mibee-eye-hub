@@ -35,7 +35,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::capability::QualityPreset;
-use crate::encoder::audio::{AudioEncoder, G711Encoder};
+use crate::encoder::audio::{AudioCodec, AudioEncoder, default_encoder};
 use crate::encoder::convert::{Yuv420p, mjpeg_to_yuv420p, rotated_dims, yuyv_to_yuv420p};
 use crate::encoder::h264::{H264Encoder, H264EncoderConfig, NalUnit};
 use crate::source::{MediaFrame, Source};
@@ -791,6 +791,8 @@ pub struct AudioCaptureSource {
     frame_rx: Option<broadcast::Receiver<AudioFrame>>,
     /// Audio encoder (G.711 by default; AAC under `aac` feature).
     encoder: Option<Box<dyn AudioEncoder>>,
+    /// Requested output codec (G.711 μ-law by default).
+    codec: AudioCodec,
     /// Whether the source has been started.
     running: bool,
 }
@@ -806,6 +808,7 @@ impl AudioCaptureSource {
             capture: None,
             frame_rx: None,
             encoder: None,
+            codec: AudioCodec::Mulaw,
             running: false,
         }
     }
@@ -815,13 +818,16 @@ impl AudioCaptureSource {
     pub fn with_device(device_name: String) -> Self {
         Self {
             device_name: Some(device_name),
-            sample_rate: 0,
-            channels: 0,
-            capture: None,
-            frame_rx: None,
-            encoder: None,
-            running: false,
+            ..Self::new()
         }
+    }
+
+    /// Select the output codec (default G.711 μ-law). AAC requires the
+    /// `aac` feature; without it the source falls back to G.711 and the
+    /// emitted frames are tagged with the codec actually produced.
+    pub fn with_codec(mut self, codec: AudioCodec) -> Self {
+        self.codec = codec;
+        self
     }
 
     /// Return whether the source has been started.
@@ -886,10 +892,10 @@ impl Source for AudioCaptureSource {
                 }
             });
 
-            // 3. Construct the encoder. Default to G.711 μ-law.
-            //    (AAC requires the `aac` feature and explicit opt-in elsewhere.)
-            let encoder: Box<dyn AudioEncoder> =
-                Box::new(G711Encoder::mulaw(sample_rate, channels));
+            // 3. Construct the encoder for the requested codec (G.711 μ-law
+            //    by default; AAC is ADTS-wrapped under the `aac` feature).
+            let encoder: Box<dyn AudioEncoder> = default_encoder(self.codec, sample_rate, channels);
+            let active_codec = encoder.codec();
 
             self.sample_rate = sample_rate;
             self.channels = channels;
@@ -901,7 +907,7 @@ impl Source for AudioCaptureSource {
             info!(
                 sample_rate,
                 channels,
-                codec = "G.711 μ-law",
+                codec = ?active_codec,
                 "AudioCaptureSource started"
             );
             Ok(())
@@ -945,8 +951,10 @@ impl Source for AudioCaptureSource {
             let encoded = encoder
                 .encode(&frame.samples)
                 .context("audio encode failed")?;
+            let codec = encoder.codec();
 
             Ok(MediaFrame::Audio {
+                codec,
                 data: encoded,
                 timestamp,
             })
