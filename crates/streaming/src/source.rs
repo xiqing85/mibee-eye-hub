@@ -9,10 +9,13 @@ use std::pin::Pin;
 
 use anyhow::Result;
 
+use crate::encoder::audio::AudioCodec;
+
 // ── MediaFrame ─────────────────────────────────────────────────────────────────
 
-/// A single media frame — either video (H.264 NAL unit data) or audio (PCM/G.711).
-#[derive(Debug, Clone, PartialEq)]
+/// A single media frame — either video (H.264 NAL unit data) or audio
+/// (encoded payload tagged with the codec that produced it).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaFrame {
     /// Video frame: H.264 NAL unit data.
     Video {
@@ -23,9 +26,12 @@ pub enum MediaFrame {
         /// Presentation timestamp in milliseconds.
         timestamp: u64,
     },
-    /// Audio frame: PCM or G.711 encoded data.
+    /// Audio frame: encoded payload (G.711 μ-law/A-law byte or AAC ADTS
+    /// frame) with the codec tag needed by outputs to pick a matching track.
     Audio {
-        /// Raw audio data.
+        /// Codec of `data` (G.711 μ-law/A-law or AAC with ADTS framing).
+        codec: AudioCodec,
+        /// Encoded audio data.
         data: Vec<u8>,
         /// Presentation timestamp in milliseconds.
         timestamp: u64,
@@ -162,12 +168,19 @@ mod tests {
     #[test]
     fn test_media_frame_audio() {
         let frame = MediaFrame::Audio {
+            codec: AudioCodec::Mulaw,
             data: vec![0xFF; 160],
             timestamp: 500,
         };
         assert!(frame.timestamp() == 500);
         assert!(frame.data().len() == 160);
-        assert!(matches!(frame, MediaFrame::Audio { .. }));
+        assert!(matches!(
+            frame,
+            MediaFrame::Audio {
+                codec: AudioCodec::Mulaw,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -192,6 +205,7 @@ mod tests {
                 timestamp: 0,
             },
             MediaFrame::Audio {
+                codec: AudioCodec::Mulaw,
                 data: vec![0xAA],
                 timestamp: 33,
             },

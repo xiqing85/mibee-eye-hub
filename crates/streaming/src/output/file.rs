@@ -8,20 +8,23 @@
 //!
 //! This replaces the previous ffmpeg `-f segment` subprocess. muxide accepts
 //! Annex B H.264 input directly and converts to AVCC internally — no manual
-//! SPS/PPS bookkeeping is required.
+//! SPS/PPS bookkeeping is required. An optional AAC-LC audio track can be
+//! enabled with [`FileOutput::with_aac_audio`]; incoming ADTS frames tagged
+//! `AudioCodec::Aac` are split and muxed as `mp4a`.
 
 use std::future::Future;
 use std::io::BufWriter;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use muxide::api::{Muxer, MuxerBuilder, VideoCodec};
+use muxide::api::{AacProfile, AudioCodec as MuxideAudioCodec, Muxer, MuxerBuilder, VideoCodec};
 use parking_lot::Mutex;
 
 use crate::capture_source::StreamDimensions;
+use crate::encoder::audio::AudioCodec;
 use crate::output::Output;
 use crate::source::MediaFrame;
 
@@ -34,8 +37,18 @@ use crate::source::MediaFrame;
 /// that covered them (rotation races fail open to empty).
 pub type SegmentSlot = Arc<Mutex<Option<(String, u64)>>>;
 
-/// Writes H.264 NAL units into rolling MP4 segment files via muxide. Audio
-/// frames are currently dropped (TODO: wire once AAC encoding is exercised).
+/// AAC-LC track settings for [`FileOutput`].
+#[derive(Debug, Clone, Copy)]
+struct AacAudioConfig {
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// Writes H.264 NAL units into rolling MP4 segment files via muxide.
+///
+/// By default the output is video-only and audio frames are dropped. Call
+/// [`with_aac_audio`](Self::with_aac_audio) to create an AAC-LC `mp4a`
+/// track; AAC ADTS frames are then muxed alongside the video.
 pub struct FileOutput {
     /// Output directory for segment files.
     path: String,
@@ -74,12 +87,17 @@ pub struct FileOutput {
     frame_count: u64,
     /// Published segment reference for media_ref lookups (#30-C).
     segment_slot: Option<SegmentSlot>,
+    /// Optional AAC-LC audio track configuration (none = video-only).
+    aac_audio: Option<AacAudioConfig>,
 }
 
 struct ActiveSegment {
     muxer: Muxer<BufWriter<std::fs::File>>,
     /// Wall-clock creation time, for rotation checks.
     created_at: std::time::Instant,
+    /// PTS (seconds, segment-relative) of the last audio frame written, so
+    /// out-of-order or batched frames are clamped to stay monotonic.
+    last_audio_pts: Option<f64>,
 }
 
 impl FileOutput {
@@ -113,7 +131,25 @@ impl FileOutput {
             was_paused: false,
             frame_count: 0,
             segment_slot: None,
+            aac_audio: None,
         }
+    }
+
+    /// Enable an AAC-LC audio track in every MP4 segment.
+    ///
+    /// `sample_rate` and `channels` describe the incoming ADTS frames
+    /// ([`MediaFrame::Audio`] with [`AudioCodec::Aac`]). Frames tagged with
+    /// another codec are dropped because MP4 does not carry G.711. Audio
+    /// arriving before a video keyframe opens a segment is dropped; once a
+    /// segment is open, each ADTS frame is written with timestamps derived
+    /// from the AAC frame duration (1024 samples / sample rate) and clamped
+    /// to stay monotonic. Call before [`start`](Output::start).
+    pub fn with_aac_audio(mut self, sample_rate: u32, channels: u16) -> Self {
+        self.aac_audio = Some(AacAudioConfig {
+            sample_rate,
+            channels,
+        });
+        self
     }
 
     /// Publish the current segment path to a shared slot (#30-C).
@@ -222,14 +258,32 @@ impl FileOutput {
             .with_context(|| format!("failed to create segment file {filename}"))?;
         let writer = BufWriter::new(file);
 
-        let muxer = MuxerBuilder::new(writer)
-            .video(VideoCodec::H264, self.width, self.height, self.fps as f64)
-            .build()
-            .context("muxide MuxerBuilder failed")?;
+        let mut builder = MuxerBuilder::new(writer).video(
+            VideoCodec::H264,
+            self.width,
+            self.height,
+            self.fps as f64,
+        );
+        if let Some(audio) = self.aac_audio {
+            if audio.sample_rate == 0 || audio.channels == 0 {
+                anyhow::bail!(
+                    "invalid AAC audio config: sample_rate={} channels={}",
+                    audio.sample_rate,
+                    audio.channels
+                );
+            }
+            builder = builder.audio(
+                MuxideAudioCodec::Aac(AacProfile::Lc),
+                audio.sample_rate,
+                audio.channels,
+            );
+        }
+        let muxer = builder.build().context("muxide MuxerBuilder failed")?;
 
         self.active = Some(ActiveSegment {
             muxer,
             created_at: std::time::Instant::now(),
+            last_audio_pts: None,
         });
 
         tracing::info!(
@@ -384,11 +438,68 @@ impl Output for FileOutput {
                     Ok(())
                 })
             }
-            MediaFrame::Audio { .. } => Box::pin(async move {
-                // Audio not yet muxed; silently drop.
-                // TODO: wire AAC track once the `aac` feature is exercised.
-                Ok(())
-            }),
+            MediaFrame::Audio {
+                codec,
+                data,
+                timestamp,
+            } => {
+                let codec = *codec;
+                let data = data.clone();
+                let timestamp = *timestamp;
+                Box::pin(async move {
+                    if !self.started {
+                        anyhow::bail!("FileOutput not started");
+                    }
+                    // Drop audio while paused (the segment is closed).
+                    let paused = self
+                        .pause_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst));
+                    if paused {
+                        return Ok(());
+                    }
+                    let Some(audio) = self.aac_audio else {
+                        return Ok(());
+                    };
+                    if codec != AudioCodec::Aac {
+                        return Ok(());
+                    }
+                    let frames = match split_adts_frames(&data) {
+                        Ok(frames) => frames,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "FileOutput dropping malformed AAC frame");
+                            return Ok(());
+                        }
+                    };
+                    let segment_start_pts = self.segment_start_pts;
+                    // Audio before a video keyframe opens a segment is
+                    // dropped: muxide requires the first video frame first.
+                    let Some(active) = self.active.as_mut() else {
+                        return Ok(());
+                    };
+                    let frame_secs = 1024.0 / f64::from(audio.sample_rate);
+                    let base = ((timestamp as f64 / 1000.0) - segment_start_pts).max(0.0);
+                    for (i, frame) in frames.iter().enumerate() {
+                        let mut pts = base + i as f64 * frame_secs;
+                        if let Some(last) = active.last_audio_pts
+                            && pts < last + frame_secs
+                        {
+                            pts = last + frame_secs;
+                        }
+                        match active.muxer.write_audio(pts, frame) {
+                            Ok(()) => active.last_audio_pts = Some(pts),
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "muxide write_audio failed; dropping AAC frame"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }
         }
     }
 
@@ -430,6 +541,42 @@ fn format_local_timestamp(epoch_secs: u64) -> String {
     let sec = secs_of_day % 60;
 
     format!("{:04}{:02}{:02}{:02}{:02}{:02}", y, m, d, hour, min, sec)
+}
+
+/// Split a buffer of concatenated ADTS frames into individual frames.
+///
+/// The encoder can emit more than one AAC-LC frame for a single PCM chunk;
+/// muxide's `write_audio` takes one ADTS frame per call, so each frame is
+/// located via the 13-bit `aac_frame_length` header field and written with
+/// its own timestamp.
+fn split_adts_frames(data: &[u8]) -> Result<Vec<&[u8]>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    while offset < data.len() {
+        if data.len() - offset < 7 {
+            anyhow::bail!("truncated ADTS header at offset {offset}");
+        }
+        let header = &data[offset..offset + 7];
+        if header[0] != 0xFF || (header[1] & 0xF0) != 0xF0 {
+            anyhow::bail!("invalid ADTS sync word at offset {offset}");
+        }
+        let header_len = if header[1] & 0x01 != 0 { 7 } else { 9 };
+        let frame_len = ((usize::from(header[3]) & 0x03) << 11)
+            | (usize::from(header[4]) << 3)
+            | ((usize::from(header[5]) & 0xE0) >> 5);
+        if frame_len < header_len || offset + frame_len > data.len() {
+            anyhow::bail!(
+                "invalid ADTS frame length {frame_len} at offset {offset} (buffer {} bytes)",
+                data.len()
+            );
+        }
+        frames.push(&data[offset..offset + frame_len]);
+        offset += frame_len;
+    }
+    Ok(frames)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -557,6 +704,7 @@ mod tests {
         let mut out = FileOutput::new(dir.to_str().unwrap(), "cam-a", 60, 0);
         out.start().await.expect("start");
         out.send_frame(&MediaFrame::Audio {
+            codec: AudioCodec::Mulaw,
             data: vec![0u8; 160],
             timestamp: 0,
         })
@@ -564,6 +712,138 @@ mod tests {
         .expect("audio dropped without error");
         assert!(out.active.is_none(), "no segment opened for audio");
         out.stop().await.expect("stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a minimal valid MPEG-4 AAC-LC mono ADTS frame at 48 kHz with
+    /// `payload_len` zero bytes after the 7-byte header.
+    fn adts_frame(payload_len: usize) -> Vec<u8> {
+        let frame_len = 7 + payload_len;
+        let mut frame = vec![0u8; frame_len];
+        frame[0] = 0xFF;
+        frame[1] = 0xF1; // MPEG-4, layer 0, protection_absent
+        frame[2] = 0x4C; // AAC-LC profile, sample-rate index 3 (48 kHz), mono
+        frame[3] = 0x40 | ((frame_len >> 11) & 0x03) as u8;
+        frame[4] = ((frame_len >> 3) & 0xFF) as u8;
+        frame[5] = (((frame_len & 0x07) << 5) | 0x1F) as u8;
+        frame[6] = 0xFC; // buffer fullness low bits (VBR)
+        frame
+    }
+
+    fn audio_frame(codec: AudioCodec, data: Vec<u8>, ts_ms: u64) -> MediaFrame {
+        MediaFrame::Audio {
+            codec,
+            data,
+            timestamp: ts_ms,
+        }
+    }
+
+    #[test]
+    fn split_adts_frames_handles_concatenated_and_malformed_input() {
+        let mut two = adts_frame(10);
+        two.extend_from_slice(&adts_frame(20));
+        let frames = split_adts_frames(&two).expect("two valid frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].len(), 17);
+        assert_eq!(frames[1].len(), 27);
+        assert_eq!(&two[..frames[0].len()], frames[0]);
+
+        assert!(split_adts_frames(&[0xFF, 0xF1, 0x4C]).is_err());
+        assert!(split_adts_frames(&[0x00; 16]).is_err());
+        let mut truncated = adts_frame(10);
+        truncated.truncate(12);
+        assert!(split_adts_frames(&truncated).is_err());
+        assert!(split_adts_frames(&[]).expect("empty ok").is_empty());
+    }
+
+    #[tokio::test]
+    async fn aac_audio_track_is_muxed_into_segments() {
+        let dir = std::env::temp_dir().join(format!("mibee-fileout-aac-{:?}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut out =
+            FileOutput::new(dir.to_str().unwrap(), "cam-aac", 60, 0).with_aac_audio(48_000, 1);
+        out.start().await.expect("start");
+
+        // Audio before the first video keyframe is dropped, not an error.
+        out.send_frame(&audio_frame(AudioCodec::Aac, adts_frame(8), 0))
+            .await
+            .expect("pre-video audio dropped");
+        assert!(out.active.is_none(), "audio alone must not open a segment");
+
+        out.send_frame(&video_frame(true, 0))
+            .await
+            .expect("keyframe");
+        // Two ADTS frames in one MediaFrame + one later frame.
+        let mut batch = adts_frame(8);
+        batch.extend_from_slice(&adts_frame(12));
+        out.send_frame(&audio_frame(AudioCodec::Aac, batch, 0))
+            .await
+            .expect("audio batch");
+        out.send_frame(&audio_frame(AudioCodec::Aac, adts_frame(16), 43))
+            .await
+            .expect("audio frame");
+        // G.711 frames cannot go into an AAC track and must be skipped.
+        out.send_frame(&audio_frame(AudioCodec::Mulaw, vec![0xFF; 160], 50))
+            .await
+            .expect("G.711 skipped");
+        out.send_frame(&video_frame(false, 33))
+            .await
+            .expect("p-frame");
+        out.stop().await.expect("stop");
+
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+            .expect("segment file");
+        let bytes = std::fs::read(file.path()).expect("read mp4");
+        assert!(
+            bytes.windows(4).any(|w| w == b"mp4a"),
+            "MP4 must carry an mp4a audio sample entry"
+        );
+        assert!(
+            bytes.windows(4).any(|w| w == b"soun"),
+            "MP4 must carry an audio track handler"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "aac")]
+    #[tokio::test]
+    async fn fdk_aac_encoder_output_muxes_end_to_end() {
+        use crate::encoder::audio::{AacEncoder, AudioEncoder};
+
+        let dir = std::env::temp_dir().join(format!("mibee-fileout-fdk-{:?}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut out =
+            FileOutput::new(dir.to_str().unwrap(), "cam-fdk", 60, 0).with_aac_audio(48_000, 1);
+        out.start().await.expect("start");
+        out.send_frame(&video_frame(true, 0))
+            .await
+            .expect("keyframe");
+
+        let mut enc = AacEncoder::new(48_000, 1, true);
+        for i in 0..4u64 {
+            let pcm = vec![0i16; 1024];
+            let adts = enc.encode(&pcm).expect("encode AAC");
+            assert!(!adts.is_empty());
+            out.send_frame(&audio_frame(AudioCodec::Aac, adts, i * 21))
+                .await
+                .expect("mux AAC");
+        }
+        out.send_frame(&video_frame(false, 33))
+            .await
+            .expect("p-frame");
+        out.stop().await.expect("stop");
+
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+            .expect("segment file");
+        let bytes = std::fs::read(file.path()).expect("read mp4");
+        assert!(bytes.windows(4).any(|w| w == b"mp4a"));
+        assert!(bytes.len() > 512, "muxed file should contain sample data");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

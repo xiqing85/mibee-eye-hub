@@ -30,12 +30,17 @@
 
 ### Fixed
 
-- **AAC-LC encoder is now real** (`aac` feature): `AacEncoder` was a stub that
-  always bailed. It now drives `fdk-aac` directly, buffering PCM into
-  1024-sample frames and emitting ADTS or raw AAC. Unit tests cover
-  partial-frame buffering, ADTS sync and multi-frame calls. Muxing the AAC
-  track into MP4 remains a follow-up: the audio source still emits G.711 and
-  `MediaFrame::Audio` carries no codec tag.
+- **AAC-LC encoder is now real and muxes into MP4** (`aac` feature):
+  `AacEncoder` drives `fdk-aac` directly, buffering PCM into 1024-sample
+  frames and emitting ADTS or raw AAC. `MediaFrame::Audio` now carries its
+  `codec` tag (G.711 μ-law/A-law or AAC), `AudioCaptureSource` selects the
+  output codec via `with_codec`, and `FileOutput::with_aac_audio(rate,
+  channels)` builds an AAC-LC `mp4a` track per segment, splitting concatenated
+  ADTS frames and writing them with monotonic timestamps (G.711 frames are
+  skipped, audio before the first video keyframe is dropped, pause holds both
+  tracks). Verified end-to-end with `ffprobe` (h264 + aac 48 kHz mono,
+  audio decodes cleanly); unit tests cover ADTS splitting, mulaw filtering,
+  pre-video audio and an fdk-aac encoder → MP4 round-trip.
 - **Stream session rows carry real counters instead of zeros**:
   `StreamHub` now tracks frames/bytes produced by the source
   (`HubStats`, exposed through `HubHandle::stats()`), and the stop

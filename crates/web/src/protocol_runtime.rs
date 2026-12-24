@@ -2045,6 +2045,7 @@ mod tests {
         // Audio frames are ignored.
         assert!(
             g.push(&streaming::source::MediaFrame::Audio {
+                codec: streaming::encoder::audio::AudioCodec::Mulaw,
                 data: vec![0x00],
                 timestamp: 0,
             })
@@ -2365,6 +2366,7 @@ mod tests {
     fn au_gatherer_skips_audio_and_empty() {
         let mut g = AuGatherer::new();
         let audio = streaming::source::MediaFrame::Audio {
+            codec: streaming::encoder::audio::AudioCodec::Mulaw,
             data: vec![0xFF; 160],
             timestamp: 1,
         };
