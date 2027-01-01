@@ -729,6 +729,11 @@ keywords_threshold = 0.25
 keywords_score = 1.0
 paraformer_model = "models/voice/paraformer/model.int8.onnx"
 paraformer_tokens = "models/voice/paraformer/tokens.txt"
+asr_backend = "paraformer"
+tinyasr_model = "models/voice/tinyasr/zh.tzf"
+tinyasr_vad = "models/voice/tinyasr/silero_vad.onnx"
+tinyasr_language = "zh-Hans"
+tinyasr_beam = 4
 capture_secs = 4
 num_threads = 1
 # Continuous dialogue (#30-B): after each spoken reply, a VAD window of
@@ -762,6 +767,11 @@ barge_in = "off"
 | `keywords_score` | f32 | `1.0` | Minimum score for an accepted wake. |
 | `paraformer_model` | String | `"models/voice/paraformer/model.int8.onnx"` | Offline paraformer checkpoint. Default is the zh build (Mandarin + embedded English); **for Cantonese/Mandarin/English use the trilingual build** (`models/voice/paraformer-trilingual/…`, 234MB, Apache-2.0, see `models/README.md`). |
 | `paraformer_tokens` | String | `"models/voice/paraformer/tokens.txt"` | Paraformer tokens file |
+| `asr_backend` | String | `"paraformer"` | ASR engine: `"paraformer"` (existing sherpa-onnx path) or `"tinyasr"` (vendored Apache-2.0 TinyASR, 30–38 MiB INT4 language pack, one language per recognition; see `models/README.md`). Missing TinyASR files leave voice disabled (fail-open, WARN in the startup log). |
+| `tinyasr_model` | String | `"models/voice/tinyasr/zh.tzf"` | TinyASR language pack (uncompressed `.tzf`; e.g. `zh.tzf` for `zh-Hans`/`zh-Hant`, `en-es-it-pt.tzf` for `en`/`es`/`it`/`pt`). Used when `asr_backend = "tinyasr"`. |
+| `tinyasr_vad` | String | `"models/voice/tinyasr/silero_vad.onnx"` | Silero VAD ONNX model for TinyASR VAD filtering. |
+| `tinyasr_language` | String | `"zh-Hans"` | One TinyASR language code per recognizer (`zh-Hans`, `zh-Hant`, `en`, …); must be present in the loaded pack. |
+| `tinyasr_beam` | usize | `4` | TinyASR full-context beam width (`1` = greedy, `4` = default). |
 | `follow_up_window_secs` | f32 | `0.0` | Wake-free follow-up window after each reply (0 = off; armed on demand by the away monitor and interrupt rounds) |
 | `vad_model` | String | `"models/voice/vad/silero_vad.onnx"` | Silero VAD for endpointing / listen windows |
 | `capture_endpointing` | bool | `true` | VAD-based endpointing while capturing a question: soft deadline extends while speaking, ~0.6 s trailing silence ends the segment |

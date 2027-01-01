@@ -22,7 +22,7 @@ vaapi = ["dep:kodecs-vaapi"]
 # Voice interaction (wake word + offline ASR via sherpa-onnx). Requires
 # the sherpa-onnx static libs at build time (SHERPA_ONNX_LIB_DIR); off by
 # default so default builds and CI need nothing extra.
-voice = ["dep:sherpa-onnx"]
+voice = ["dep:sherpa-onnx", "dep:tinyasr"]
 # Local LLM dialogue (llama.cpp via llama-cpp-2). Builds llama.cpp from
 # source — significant compile time, off by default.
 llm = ["dep:llama-cpp-2"]
@@ -72,6 +72,8 @@ ort = { version = "2.0.0-rc.13", optional = true, default-features = false, feat
 # loading of tokenizer.json, no Python in sight.
 tokenizers = { version = "0.21", optional = true, default-features = false, features = ["onig"] }
 sherpa-onnx = { version = "=1.13.8", optional = true }
+# TinyASR (Apache-2.0, vendored) — alternative ASR backend (`voice.asr_backend = "tinyasr"`).
+tinyasr = { workspace = true, optional = true }
 # default-features off: no openmp (the statically linked sherpa-onnx
 # already embeds its own OpenMP runtime — two static OpenMP copies in one
 # binary corrupt each other's init and abort with bad_alloc).

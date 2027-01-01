@@ -235,6 +235,10 @@ pub fn wake_word_to_keyword_line(word: &str) -> Result<String, String> {
     Ok(format!("{} @{}", tokens.join(" "), word))
 }
 
+fn default_tinyasr_beam() -> usize {
+    4
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceConfig {
@@ -258,6 +262,24 @@ pub struct VoiceConfig {
     /// Offline recognizer (paraformer zh int8).
     pub paraformer_model: String,
     pub paraformer_tokens: String,
+    /// ASR backend: `"paraformer"` (default, existing behaviour) or
+    /// `"tinyasr"` (vendored Apache-2.0 TinyASR, single language per
+    /// recognition, 30–38 MiB INT4 language packs, very low RAM).
+    #[serde(default)]
+    pub asr_backend: String,
+    /// TinyASR recognizer pack (`.tzf`, uncompressed — e.g. `zh.tzf`).
+    #[serde(default)]
+    pub tinyasr_model: String,
+    /// TinyASR Silero VAD ONNX model (`silero_vad.onnx`).
+    #[serde(default)]
+    pub tinyasr_vad: String,
+    /// TinyASR language code (one language per recognition; the zh pack
+    /// has `zh-Hans` / `zh-Hant`, the en pack `en` / `es` / `it` / `pt`).
+    #[serde(default)]
+    pub tinyasr_language: String,
+    /// TinyASR full-context beam width (1 = greedy, default 4).
+    #[serde(default = "default_tinyasr_beam")]
+    pub tinyasr_beam: usize,
     /// Seconds of audio captured after a wake word before transcription.
     pub capture_secs: u32,
     /// ASR text replacements (SPEC appendix A #56): phrase-level
@@ -326,6 +348,11 @@ impl Default for VoiceConfig {
             keywords_score: 1.0,
             paraformer_model: "models/voice/paraformer/model.int8.onnx".into(),
             paraformer_tokens: "models/voice/paraformer/tokens.txt".into(),
+            asr_backend: "paraformer".into(),
+            tinyasr_model: "models/voice/tinyasr/zh.tzf".into(),
+            tinyasr_vad: "models/voice/tinyasr/silero_vad.onnx".into(),
+            tinyasr_language: "zh-Hans".into(),
+            tinyasr_beam: 4,
             capture_secs: 4,
             replacements: Vec::new(),
             num_threads: 1,
@@ -343,11 +370,90 @@ impl Default for VoiceConfig {
     }
 }
 
+/// ASR backend (`voice`-feature builds only): either the existing
+/// sherpa-onnx paraformer recognizer or the vendored TinyASR engine.
+#[cfg(feature = "voice")]
+pub(crate) enum AsrEngine {
+    Paraformer {
+        recognizer: Arc<sherpa_onnx::OfflineRecognizer>,
+    },
+    Tinyasr {
+        models: Box<std::sync::Mutex<tinyasr::Models>>,
+        lang: String,
+        beam: usize,
+    },
+}
+
+#[cfg(feature = "voice")]
+impl AsrEngine {
+    /// Model label for the observability call log.
+    pub(crate) fn model_name(&self) -> &'static str {
+        match self {
+            AsrEngine::Paraformer { .. } => "paraformer-zh",
+            AsrEngine::Tinyasr { .. } => "tinyasr",
+        }
+    }
+
+    /// Offline-transcribe a 16 kHz mono waveform (empty string on failure).
+    pub(crate) fn transcribe(&self, waveform: &[f32]) -> String {
+        let call = observability::model_call("voice.asr", self.model_name());
+        let r = {
+            let _span = call.enter();
+            match self {
+                AsrEngine::Paraformer { recognizer } => {
+                    let stream = recognizer.create_stream();
+                    stream.accept_waveform(16_000, waveform);
+                    recognizer.decode(&stream);
+                    stream.get_result().map(|r| r.text)
+                }
+                AsrEngine::Tinyasr { models, lang, beam } => {
+                    let models = models
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut tr = match tinyasr::Transcription::new(&models, lang, *beam) {
+                        Ok(tr) => tr,
+                        Err(e) => {
+                            warn!(error = %e, "voice: tinyasr transcription setup failed");
+                            return String::new();
+                        }
+                    };
+                    tr.push(waveform);
+                    tr.finish();
+                    let mut words = Vec::new();
+                    for piece in tr.by_ref() {
+                        words.extend(piece);
+                    }
+                    Some(tinyasr_words_to_text(&words))
+                }
+            }
+        };
+        match &r {
+            Some(_) => call.finish_ok(None, None),
+            None => call.finish_err(),
+        }
+        r.unwrap_or_default()
+    }
+}
+
+/// Join TinyASR words: no space before a word carrying `join: true`
+/// (CJK characters/syllables); spaces otherwise.
+#[cfg(feature = "voice")]
+fn tinyasr_words_to_text(words: &[tinyasr::Word]) -> String {
+    let mut out = String::new();
+    for word in words {
+        if !out.is_empty() && !word.join {
+            out.push(' ');
+        }
+        out.push_str(&word.text);
+    }
+    out
+}
+
 /// Inference backends (`voice`-feature builds only).
 #[cfg(feature = "voice")]
 struct VoiceInternals {
     kws: Arc<sherpa_onnx::KeywordSpotter>,
-    recognizer: Arc<sherpa_onnx::OfflineRecognizer>,
+    recognizer: Arc<AsrEngine>,
     /// Speaker-embedding extractor; `None` (missing model file) keeps KWS +
     /// ASR alive and only disables the speaker features.
     embed: Option<Arc<sherpa_onnx::SpeakerEmbeddingExtractor>>,
@@ -474,6 +580,7 @@ impl VoiceEngine {
                     keywords_threshold = config.keywords_threshold,
                     keywords_score = config.keywords_score,
                     num_threads = config.num_threads,
+                    asr_backend = %config.asr_backend,
                     capture_secs = config.capture_secs,
                     speaker_model = %config.speaker_embedding_model,
                     speaker_features = internals.embed.is_some(),
@@ -527,9 +634,9 @@ impl VoiceEngine {
             warn!(error = %e, "voice: KWS unavailable (voice stays disabled, fail-open)");
             anyhow::anyhow!("KWS model unavailable (see startup log)")
         })?;
-        let recognizer = build_recognizer_for(config).map_err(|e| {
-            warn!(error = %e, "voice: paraformer unavailable (voice stays disabled, fail-open)");
-            anyhow::anyhow!("paraformer model unavailable (see startup log)")
+        let recognizer = build_asr_engine(config).map_err(|e| {
+            warn!(error = %e, "voice: ASR backend unavailable (voice stays disabled, fail-open)");
+            anyhow::anyhow!("ASR model unavailable (see startup log)")
         })?;
         // Speaker embedding is an optional add-on: a missing file only
         // disables the speaker features (verify gate, tagging, enrollment).
@@ -1340,20 +1447,8 @@ impl VoiceEngine {
 
 /// Offline-transcribe a 16 kHz mono waveform (empty string on failure).
 #[cfg(feature = "voice")]
-fn transcribe(recognizer: &sherpa_onnx::OfflineRecognizer, waveform: &[f32]) -> String {
-    let call = observability::model_call("voice.asr", "paraformer-zh");
-    let r = {
-        let _span = call.enter();
-        let stream = recognizer.create_stream();
-        stream.accept_waveform(16_000, waveform);
-        recognizer.decode(&stream);
-        stream.get_result().map(|r| r.text)
-    };
-    match &r {
-        Some(_) => call.finish_ok(None, None),
-        None => call.finish_err(),
-    }
-    r.unwrap_or_default()
+fn transcribe(recognizer: &AsrEngine, waveform: &[f32]) -> String {
+    recognizer.transcribe(waveform)
 }
 
 /// Load the optional follow-up VAD (silero). Missing model is an error
@@ -1535,6 +1630,68 @@ pub(crate) fn build_recognizer_for(
         .ok_or_else(|| anyhow::anyhow!("OfflineRecognizer::create failed"))
 }
 
+/// Build the configured ASR backend (`voice.asr_backend`).
+#[cfg(feature = "voice")]
+pub(crate) fn build_asr_engine(config: &VoiceConfig) -> anyhow::Result<AsrEngine> {
+    match config.asr_backend.as_str() {
+        "" | "paraformer" => {
+            let recognizer = build_recognizer_for(config)?;
+            Ok(AsrEngine::Paraformer {
+                recognizer: Arc::new(recognizer),
+            })
+        }
+        "tinyasr" => {
+            for (label, path) in [
+                ("tinyasr_model", &config.tinyasr_model),
+                ("tinyasr_vad", &config.tinyasr_vad),
+            ] {
+                if !std::path::Path::new(path).exists() {
+                    anyhow::bail!("voice.{label}: file not found: {path}");
+                }
+            }
+            let mut models = tinyasr::Models::load_file(&config.tinyasr_model, &config.tinyasr_vad)
+                .map_err(|e| anyhow::anyhow!("voice.tinyasr_model: load failed: {e}"))?;
+            models.set_threads(config.num_threads.max(1) as usize);
+            if config.tinyasr_language.trim().is_empty() {
+                anyhow::bail!("voice.tinyasr_language: empty language code");
+            }
+            Ok(AsrEngine::Tinyasr {
+                models: Box::new(std::sync::Mutex::new(models)),
+                lang: config.tinyasr_language.clone(),
+                beam: if config.tinyasr_beam == 0 {
+                    default_tinyasr_beam()
+                } else {
+                    config.tinyasr_beam
+                },
+            })
+        }
+        other => anyhow::bail!(
+            "voice.asr_backend: unsupported backend {other:?} (expected \"paraformer\" or \"tinyasr\")"
+        ),
+    }
+}
+
+/// Self-test/bench ASR override env vars (no config file edit needed).
+fn apply_asr_env_overrides(config: &mut VoiceConfig) {
+    if let Ok(b) = std::env::var("VOICE_SELFTEST_ASR_BACKEND") {
+        config.asr_backend = b;
+    }
+    if let Ok(m) = std::env::var("VOICE_SELFTEST_TINYASR_MODEL") {
+        config.tinyasr_model = m;
+    }
+    if let Ok(v) = std::env::var("VOICE_SELFTEST_TINYASR_VAD") {
+        config.tinyasr_vad = v;
+    }
+    if let Ok(l) = std::env::var("VOICE_SELFTEST_TINYASR_LANG") {
+        config.tinyasr_language = l;
+    }
+    if let Ok(b) = std::env::var("VOICE_SELFTEST_TINYASR_BEAM")
+        && let Ok(b) = b.parse::<usize>()
+    {
+        config.tinyasr_beam = b;
+    }
+}
+
 #[cfg_attr(not(feature = "voice"), allow(dead_code))]
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1598,8 +1755,9 @@ pub fn bench_voice(manifest_path: &str) -> anyhow::Result<serde_json::Value> {
         if let Ok(t) = std::env::var("VOICE_SELFTEST_PARAFORMER_TOKENS") {
             config.paraformer_tokens = t;
         }
+        apply_asr_env_overrides(&mut config);
         let kws = build_kws(&config)?;
-        let recognizer = build_recognizer_for(&config)?;
+        let recognizer = build_asr_engine(&config)?;
         let mut out: Vec<serde_json::Value> = Vec::new();
         let mut cer_sum = 0.0f64;
         let mut asr_ms_sum = 0.0f64;
@@ -1726,10 +1884,11 @@ pub fn selftest_voice(path: &str) -> anyhow::Result<serde_json::Value> {
     if let Ok(t) = std::env::var("VOICE_SELFTEST_PARAFORMER_TOKENS") {
         config.paraformer_tokens = t;
     }
+    apply_asr_env_overrides(&mut config);
     #[cfg(feature = "voice")]
     {
         let kws = build_kws(&config)?;
-        let recognizer = build_recognizer_for(&config)?;
+        let recognizer = build_asr_engine(&config)?;
         let mut resampler = capture::audio_monitor::LinearResampler::new(
             f64::from(wav.sample_rate) / f64::from(capture::audio_monitor::TARGET_RATE),
         );
@@ -1823,12 +1982,65 @@ mod tests {
         assert!((c.speaker_threshold - 0.55).abs() < f32::EPSILON);
         assert!((c.verify_window_secs - 2.0).abs() < f32::EPSILON);
         assert!(c.speaker_embedding_model.contains("speaker"));
+        assert_eq!(c.asr_backend, "paraformer");
+        assert!(c.tinyasr_model.ends_with("zh.tzf"));
+        assert_eq!(c.tinyasr_language, "zh-Hans");
+        assert_eq!(c.tinyasr_beam, 4);
+        let cfg_over: VoiceConfig = toml::from_str(
+            "asr_backend = \"tinyasr\"\ntinyasr_model = \"x.tzf\"\ntinyasr_language = \"en\"",
+        )
+        .unwrap();
+        assert_eq!(cfg_over.asr_backend, "tinyasr");
+        assert_eq!(cfg_over.tinyasr_model, "x.tzf");
+        assert_eq!(cfg_over.tinyasr_language, "en");
         // #45: interruption on by default, playback barge-in opt-in.
         assert!(c.interrupt_enable);
         assert!((c.interrupt_confidence - 0.6).abs() < f32::EPSILON);
         assert_eq!(c.barge_in, "off", "aec barge-in needs the host AEC source");
         let cfg: VoiceConfig = toml::from_str("barge_in = \"aec\"").unwrap();
         assert_eq!(cfg.barge_in, "aec");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn tinyasr_words_join_and_backend_rejects_unknown() {
+        let words = vec![
+            tinyasr::Word {
+                text: "开".into(),
+                start: 0.0,
+                end: 0.1,
+                join: false,
+            },
+            tinyasr::Word {
+                text: "放".into(),
+                start: 0.1,
+                end: 0.2,
+                join: true,
+            },
+            tinyasr::Word {
+                text: "time".into(),
+                start: 0.2,
+                end: 0.3,
+                join: false,
+            },
+        ];
+        assert_eq!(tinyasr_words_to_text(&words), "开放 time");
+        let bad = VoiceConfig {
+            asr_backend: "no-such-backend".into(),
+            ..VoiceConfig::default()
+        };
+        assert!(build_asr_engine(&bad).is_err());
+        let missing = VoiceConfig {
+            asr_backend: "tinyasr".into(),
+            tinyasr_model: "/nonexistent/zh.tzf".into(),
+            tinyasr_vad: "/nonexistent/vad.onnx".into(),
+            ..VoiceConfig::default()
+        };
+        let Err(err) = build_asr_engine(&missing) else {
+            panic!("missing TinyASR files must be rejected");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("tinyasr_model"), "{msg}");
     }
 
     #[test]

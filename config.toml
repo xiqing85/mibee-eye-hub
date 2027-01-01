@@ -181,6 +181,13 @@ enabled = false
 # keywords_score = 1.0
 # paraformer_model = "models/voice/paraformer/model.int8.onnx"
 # paraformer_tokens = "models/voice/paraformer/tokens.txt"
+# ASR backend: "paraformer" (default) or "tinyasr" (Apache-2.0, 30-38 MiB
+# INT4 language packs, low RAM; one language per recognition).
+# asr_backend = "tinyasr"
+# tinyasr_model = "models/voice/tinyasr/zh.tzf"
+# tinyasr_vad = "models/voice/tinyasr/silero_vad.onnx"
+# tinyasr_language = "zh-Hans"
+# tinyasr_beam = 4
 # capture_secs = 4
 # num_threads = 1
 

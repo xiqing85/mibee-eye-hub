@@ -312,12 +312,22 @@ pub async fn run_full(form: &'static str, args: Args) -> anyhow::Result<()> {
         .filter(|p| !p.is_empty())
         .cloned()
         .collect::<Vec<String>>();
+        // The active ASR backend's weights: TinyASR swaps the paraformer
+        // recognizer for its compact language pack + Silero VAD.
+        let asr_paths: Vec<String> = if config.voice.asr_backend == "tinyasr" {
+            vec![
+                config.voice.tinyasr_model.clone(),
+                config.voice.tinyasr_vad.clone(),
+            ]
+        } else {
+            vec![config.voice.paraformer_model.clone()]
+        };
         let mut voice_paths = vec![
             config.voice.kws_encoder.clone(),
             config.voice.kws_decoder.clone(),
             config.voice.kws_joiner.clone(),
-            config.voice.paraformer_model.clone(),
         ];
+        voice_paths.extend(asr_paths.iter().cloned());
         if config.voice.speaker_verify {
             voice_paths.push(config.voice.speaker_embedding_model.clone());
         }
@@ -402,14 +412,16 @@ pub async fn run_full(form: &'static str, args: Args) -> anyhow::Result<()> {
                     config.meeting.segmentation_model.clone(),
                     config.meeting.punctuation_model.clone(),
                     // Meeting runs its own ASR pass over the session
-                    // WAV, loading the paraformer weights itself. When
-                    // the voice engine is off (pickup/dictation
+                    // WAV, loading the configured ASR weights itself.
+                    // When the voice engine is off (pickup/dictation
                     // deployments leave `[voice]` off), those bytes ride
                     // this feature's bill; when voice is admitted
                     // earlier in priority order, file_cost_mib_shared
                     // already billed the file and it costs nothing here.
-                    config.voice.paraformer_model.clone(),
-                ],
+                ]
+                .into_iter()
+                .chain(asr_paths.iter().cloned())
+                .collect(),
                 overhead_mib: 30,
                 // No depends_on: meeting rides the voice *models*
                 // (billed above), not the voice engine — dictation

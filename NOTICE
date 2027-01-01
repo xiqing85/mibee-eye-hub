@@ -17,6 +17,10 @@ distributed as part of this product's release artifacts.
 Optional build-time features (not part of default builds or release
 artifacts):
 
+- The `voice` feature compiles the vendored TinyASR engine
+  (https://github.com/dkaraush/tinyasr, Apache License 2.0, source in
+  third_party/tinyasr/). Optional deployment assets: TinyASR language packs
+  (TelegramMessenger/TinyASR, Apache-2.0) and Silero VAD (MIT).
 - The `voice` feature statically links sherpa-onnx
   (https://github.com/k2-fsa/sherpa-onnx, Apache License 2.0), which bundles
   kaldi-native-fbank, espeak-ng (GPL-3.0 with exceptions) and ONNX Runtime

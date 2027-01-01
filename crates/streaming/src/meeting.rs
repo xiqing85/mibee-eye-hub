@@ -268,6 +268,14 @@ impl MeetingEngine {
                 "segmentation model not found: {}",
                 config.segmentation_model
             );
+        } else if voice.asr_backend == "tinyasr" {
+            if !std::path::Path::new(&voice.tinyasr_model).exists() {
+                reason = format!("ASR model not found: {}", voice.tinyasr_model);
+            } else if !std::path::Path::new(&voice.tinyasr_vad).exists() {
+                reason = format!("ASR vad not found: {}", voice.tinyasr_vad);
+            } else if voice.tinyasr_language.trim().is_empty() {
+                reason = "ASR language is empty".into();
+            }
         } else if !std::path::Path::new(&voice.paraformer_model).exists() {
             reason = format!("ASR model not found: {}", voice.paraformer_model);
         } else if !std::path::Path::new(&voice.paraformer_tokens).exists() {
@@ -620,7 +628,7 @@ impl SharedState {
 #[cfg(feature = "voice")]
 struct MeetingModels {
     diarizer: sherpa_onnx::OfflineSpeakerDiarization,
-    recognizer: sherpa_onnx::OfflineRecognizer,
+    recognizer: super::voice::AsrEngine,
     punct: Option<sherpa_onnx::OfflinePunctuation>,
 }
 
@@ -677,7 +685,7 @@ impl MeetingModels {
         .ok_or("OfflineSpeakerDiarization::create failed")?;
 
         let recognizer =
-            super::voice::build_recognizer_for(voice).map_err(|e| format!("ASR model: {e}"))?;
+            super::voice::build_asr_engine(voice).map_err(|e| format!("ASR model: {e}"))?;
 
         let punct = if config.punctuation_model.is_empty() {
             None
@@ -708,11 +716,8 @@ impl MeetingModels {
 }
 
 #[cfg(feature = "voice")]
-fn transcribe_segment(recognizer: &sherpa_onnx::OfflineRecognizer, waveform: &[f32]) -> String {
-    let stream = recognizer.create_stream();
-    stream.accept_waveform(16_000, waveform);
-    recognizer.decode(&stream);
-    stream.get_result().map(|r| r.text).unwrap_or_default()
+fn transcribe_segment(recognizer: &super::voice::AsrEngine, waveform: &[f32]) -> String {
+    recognizer.transcribe(waveform)
 }
 
 /// Resample the parsed WAV to the diarizer's expected rate when needed
