@@ -674,6 +674,11 @@ keywords_threshold = 0.25
 keywords_score = 1.0
 paraformer_model = "models/voice/paraformer/model.int8.onnx"
 paraformer_tokens = "models/voice/paraformer/tokens.txt"
+asr_backend = "paraformer"
+tinyasr_model = "models/voice/tinyasr/zh.tzf"
+tinyasr_vad = "models/voice/tinyasr/silero_vad.onnx"
+tinyasr_language = "zh-Hans"
+tinyasr_beam = 4
 capture_secs = 4
 num_threads = 1
 # 连续对话（#30-B）：每次语音回复后开启等长跟问窗口，窗口内无需唤醒词
@@ -706,6 +711,11 @@ barge_in = "off"
 | `keywords_score` | f32 | `1.0` | 接受唤醒的最低得分。 |
 | `paraformer_model` | String | `"models/voice/paraformer/model.int8.onnx"` | 离线 paraformer 转写模型。缺省为中文版（普通话+嵌入英文）；**粤语/普通话/英语请换三语版**（`models/voice/paraformer-trilingual/…`，234MB，Apache-2.0，见 `models/README.md`）。 |
 | `paraformer_tokens` | String | `"models/voice/paraformer/tokens.txt"` | paraformer tokens 文件 |
+| `asr_backend` | String | `"paraformer"` | ASR 引擎：`"paraformer"`（现有 sherpa-onnx 路径）或 `"tinyasr"`（内置 Apache-2.0 TinyASR，30–38 MiB INT4 语言包，单次识别一种语言；见 `models/README.md`）。TinyASR 文件缺失时语音功能保持禁用（fail-open，启动日志 WARN）。 |
+| `tinyasr_model` | String | `"models/voice/tinyasr/zh.tzf"` | TinyASR 语言包（解压后的 `.tzf`；如 `zh.tzf` 含 `zh-Hans`/`zh-Hant`，`en-es-it-pt.tzf` 含 `en`/`es`/`it`/`pt`）。`asr_backend = "tinyasr"` 时使用。 |
+| `tinyasr_vad` | String | `"models/voice/tinyasr/silero_vad.onnx"` | TinyASR 使用的 Silero VAD ONNX 模型。 |
+| `tinyasr_language` | String | `"zh-Hans"` | 单个 TinyASR 语言代码（`zh-Hans`、`zh-Hant`、`en` 等），必须存在于已加载语言包中。 |
+| `tinyasr_beam` | usize | `4` | TinyASR 全上下文 beam 宽度（`1` = 贪心，默认 `4`）。 |
 | `follow_up_window_secs` | f32 | `0.0` | 回复后的免唤醒跟问窗（0 = 关闭；离家监听与打断轮按需临时武装） |
 | `vad_model` | String | `"models/voice/vad/silero_vad.onnx"` | 断句/监听窗用的 Silero VAD |
 | `capture_endpointing` | bool | `true` | 采音期 VAD 断句：说话中软死线顺延，~0.6s 尾静音即切段转写 |

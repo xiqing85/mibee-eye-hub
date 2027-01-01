@@ -19,6 +19,7 @@ Download to this directory; every engine fails open without them.
 | Path | Source | Size | License |
 |---|---|---|---|
 | `voice/kws/`, `voice/paraformer/` | k2-fsa sherpa-onnx release `asr-multi-zh-hans` / keyword models (`kws.tar.bz2` untracked; extracted onnx files untracked) | ~250 MB | Apache-2.0 |
+| `voice/tinyasr/zh.tzf`, `voice/tinyasr/silero_vad.onnx` | HF `TelegramMessenger/TinyASR` (`models/zh.tzf.gz`, `models/silero_vad.onnx.gz`, gunzip; `en-es-it-pt.tzf.gz` for English/Spanish/Italian/Portuguese) | 48 MB + 2.2 MB | Apache-2.0 |
 
 ## Meeting diarization + punctuation (feature `voice`, opt-in config `[meeting]`)
 
@@ -66,3 +67,10 @@ k2-fsa release `sherpa-onnx-v1.13.8-linux-x64-static-lib.tar.bz2`, build with
 `SHERPA_ONNX_LIB_DIR=<extracted>/lib` (arm64 equivalents exist for the Pi
 deployments). The `llm` feature needs AVX2-class CPUs (llama.cpp GGML kernels)
 — Sandy Bridge and older hosts must build with `--features voice` only.
+
+TinyASR is an alternative ASR backend (`[voice] asr_backend = "tinyasr"`):
+download the desired `.tzf.gz` language pack and `silero_vad.onnx.gz` from
+`https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models` (mirror:
+`hf-mirror.com`), gunzip them, and place them under `models/voice/tinyasr/`.
+The vendored source lives in `third_party/tinyasr/` (official Apache-2.0
+main branch, NOT the GPL-3.0 crates.io 0.1.0 release).

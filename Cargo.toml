@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["third_party/tinyasr"]
 members = [
     "crates/capture",
     "crates/protocols",
@@ -17,6 +18,8 @@ license = "Apache-2.0"
 rust-version = "1.88"
 
 [workspace.dependencies]
+# TinyASR — vendored official Apache-2.0 source (crates.io 0.1.0 is pre-relicense GPL-3.0).
+tinyasr = { path = "third_party/tinyasr" }
 # Sans-IO WebRTC (WHEP/WHIP signalling, ICE/DTLS/SRTP/BWE) for the hub.
 str0m = "0.26"
 # ONVIF Device stack — 0.13.0: radiometry/fault/digest/cap parity + the

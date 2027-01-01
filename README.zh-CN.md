@@ -26,7 +26,7 @@
 - **PTZ 代理** — GB `PTZCmd` 翻译到外接 ONVIF 云台（ContinuousMove/Stop、预置位），经 `gb28181.ptz_onvif_endpoint` 配置；未配置头之前保持无操作应答
 - **TTS 变声** — `[tts] voice_change = off|high|low` 合成播放变调
 - **端侧智能（全部故障开放、主动开启）** — 视觉目标检测（NanoDet）实时叠加框；声音事件检测（YAMNet）发出 `source: "audio"` 告警（投票平滑 + 逐类冷却）；用户绘制入侵/越线区域 + ByteTrack 子集跟踪（`zone_event` SSE）；OCR（PP-OCR v4/v5，`POST /api/ocr`）——SPEC 附录 A #21
-- **语音交互** — 唤醒词小蜜蜂（sherpa-onnx zipformer KWS）→ 离线 paraformer 三语转写 → 本地 LLM 回复（llama.cpp + Qwen3 GGUF）→ 按回复语言选音色的 TTS 播报（粤/英/普通话；sherpa-onnx CLI 子进程，GPL 隔离）；跟问窗口内免唤醒连续对话（`follow_up_window_secs`）；对话面板实时麦克风波形条（`audio_level` SSE）——SPEC 附录 A #22/#30/#36
+- **语音交互** — 唤醒词小蜜蜂（sherpa-onnx zipformer KWS）→ 离线转写（paraformer，或经 `voice.asr_backend = "tinyasr"` 可选 Apache-2.0 TinyASR 后端，30–38 MiB INT4 语言包）→ 本地 LLM 回复（llama.cpp + Qwen3 GGUF）→ 按回复语言选音色的 TTS 播报（粤/英/普通话；sherpa-onnx CLI 子进程，GPL 隔离）；跟问窗口内免唤醒连续对话（`follow_up_window_secs`）；对话面板实时麦克风波形条（`audio_level` SSE）——SPEC 附录 A #22/#30/#36
 - **接地对话（SPEC 附录 A #29/#35）** — 每轮回答都知道相机当前看到什么（实时检测 + VLM 告警描述）、本地时钟与系统状态，可选注入天气；`vision:true` 把新鲜帧交给端侧 VLM 看图直答；配置云端后对话云优先、失败回落本地（`engine` 披露实际路径）
 - **告警智能** — 告警画面的视觉-语言描述（Qwen3-VL 经 llama.cpp mtmd），异步 `alarm_description` SSE，绝不延迟告警本身；单飞调度 + 描述间隔下限
 - **H.264 / H.265** — 手写 NAL 单元解析器、关键帧检测、SPS/PPS 提取
